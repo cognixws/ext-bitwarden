@@ -12,6 +12,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -24,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -336,6 +338,7 @@ func readSettings(ctx context.Context, h host) (map[string]string, map[string]an
 // publishBoth keeps the tab's names current for both products: Secrets
 // Manager's secrets and Password Manager's logins, whichever is connected.
 func publishBoth(h host, sm *bitwardenVendor, pm *passwordManager) {
+	var published itemPublication
 	for {
 		ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 		secrets, values, err := readSettings(ctx, h)
@@ -359,7 +362,7 @@ func publishBoth(h host, sm *bitwardenVendor, pm *passwordManager) {
 					log.Printf("publish logins: %v", err)
 				}
 			}
-			publishItems(h, items)
+			published.publish(h, items, time.Now())
 		}
 		cancel()
 		time.Sleep(30 * time.Second)
@@ -517,11 +520,12 @@ func (o *bitwardenVendor) connect(token string) {
 // from the sealed settings, and republish whenever it changed or the cache
 // expired.
 func (o *bitwardenVendor) publishLoop(h host) {
+	var published itemPublication
 	for {
 		if token, err := o.token(context.Background()); err == nil && token != "" {
 			o.connect(token)
 			if items, err := o.items(context.Background()); err == nil {
-				publishItems(h, items)
+				published.publish(h, items, time.Now())
 			} else {
 				log.Printf("publish: %v", err)
 			}
@@ -530,28 +534,54 @@ func (o *bitwardenVendor) publishLoop(h host) {
 	}
 }
 
-func publishItems(h host, items []sourceItem) {
-	if len(items) > 500 {
-		items = items[:500]
+const republishInterval = 30 * time.Minute
+
+type itemPublication struct {
+	hash [sha256.Size]byte
+	at   time.Time
+}
+
+func (p *itemPublication) publish(h host, items []sourceItem, now time.Time) {
+	ordered := append([]sourceItem{}, items...)
+	slices.SortFunc(ordered, func(a, b sourceItem) int {
+		return cmp.Or(cmp.Compare(a.Label, b.Label), cmp.Compare(a.Ref, b.Ref))
+	})
+	if len(ordered) > 500 {
+		ordered = ordered[:500]
 	}
-	body, _ := json.Marshal(map[string]any{"items": items})
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.url+"/api/ext/v1/vaults/items", strings.NewReader(string(body)))
-	if err != nil {
+	body, _ := json.Marshal(map[string]any{"items": ordered})
+	hash := sha256.Sum256(body)
+	changed := p.at.IsZero() || hash != p.hash
+	if !changed && now.Sub(p.at) < republishInterval {
 		return
+	}
+
+	if err := publishItems(h, body); err != nil {
+		log.Printf("publish: %v", err)
+		return
+	}
+	p.hash, p.at = hash, now
+	if changed {
+		log.Printf("published %d names", len(ordered))
+	}
+}
+
+func publishItems(h host, body []byte) error {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, h.url+"/api/ext/v1/vaults/items", bytes.NewReader(body))
+	if err != nil {
+		return err
 	}
 	req.Header.Set("X-PiCode-Extension-Token", h.token)
 	req.Header.Set("Content-Type", "application/json")
 	res, err := hostClient().Do(req)
 	if err != nil {
-		log.Printf("publish: %v", err)
-		return
+		return err
 	}
 	defer drainBody(res)
 	if res.StatusCode != http.StatusOK {
-		log.Printf("publish: %d", res.StatusCode)
-		return
+		return fmt.Errorf("host returned %d", res.StatusCode)
 	}
-	log.Printf("published %d names", len(items))
+	return nil
 }
 
 // fakeVendor answers from a JSON fixture. QA only: main refuses to start it
@@ -579,8 +609,9 @@ func newFakeVendor(path string) (vendor, error) {
 // publishLoop keeps the fixture's names on the Vaults tab the way the real
 // vendor publishes them, so QA sees the populated states.
 func (f *fakeVendor) publishLoop(h host) {
+	var published itemPublication
 	for {
-		publishItems(h, f.itemList)
+		published.publish(h, f.itemList, time.Now())
 		time.Sleep(30 * time.Second)
 	}
 }
