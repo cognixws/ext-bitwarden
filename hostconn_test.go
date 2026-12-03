@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,12 +11,14 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -123,7 +126,8 @@ func TestHostConnectionsBounded(t *testing.T) {
 			t.Fatalf("readSettings call %d: %v", i+1, err)
 		}
 		cancel()
-		publishItems(h, []sourceItem{{Ref: "bws://QA/api-key", Label: "api-key", Vault: "QA"}})
+		var published itemPublication
+		published.publish(h, []sourceItem{{Ref: "bws://QA/api-key", Label: "api-key", Vault: "QA"}}, time.Now())
 	}
 	time.Sleep(100 * time.Millisecond)
 
@@ -132,5 +136,48 @@ func TestHostConnectionsBounded(t *testing.T) {
 	const limit = 5
 	if got > limit {
 		t.Fatalf("%d calls opened %d connections (limit %d): one idle connection left behind per call", rounds*2, got, limit)
+	}
+}
+
+func TestItemPublication(t *testing.T) {
+	var logs bytes.Buffer
+	writer := log.Writer()
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(writer) })
+	var requests atomic.Int32
+	var fail atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		if fail.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	var published itemPublication
+	h := host{url: srv.URL}
+	start := time.Now()
+	a := sourceItem{Ref: "a", Label: "Same name"}
+	b := sourceItem{Ref: "b", Label: "Same name"}
+	publish := func(after time.Duration, want int32, items ...sourceItem) {
+		t.Helper()
+		published.publish(h, items, start.Add(after))
+		if got := requests.Load(); got != want {
+			t.Fatalf("at %v: POST count = %d, want %d", after, got, want)
+		}
+	}
+	publish(0, 1, a, b)
+	publish(time.Minute, 1, b, a)
+	publish(republishInterval, 2, b, a)
+	fail.Store(true)
+	publish(republishInterval+time.Minute, 3, a)
+	fail.Store(false)
+	publish(republishInterval+2*time.Minute, 4, a)
+	publish(republishInterval+3*time.Minute, 4, a)
+	if got := logs.String(); strings.Count(got, "published ") != 2 ||
+		strings.Count(got, "publish: host returned 503") != 1 {
+		t.Fatalf("expected two change logs and one error log, got %q", got)
 	}
 }
